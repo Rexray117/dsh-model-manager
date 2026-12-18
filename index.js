@@ -12,9 +12,8 @@
  *   GET  /api/model-manager/quota?days=7         remaining credits + burn rate
  *   POST /api/model-manager/quota/refresh        re-query upstream balances
  *
- * Every route is fenced the way the kernel fences its own `/api` routes: the
- * connection service's admission when the composition mounts it, otherwise a
- * structural check (loopback host, no cross-site fetch, Origin/Referer match).
+ * Routes are registered with `auth: 'required'`: the DSH 0.3 WebServer performs
+ * the connection admission itself and passes the admitted peer to the handler.
  */
 
 import { channelState, createQuota, dayKey, dshHome, parseMultiplier } from './quota.js'
@@ -22,10 +21,10 @@ import { createUsage } from './usage.js'
 import { createSessionScan } from './session-scan.js'
 import { createPlanUsage } from './opencode-plan.js'
 import { createHidden } from './hidden.js'
+import { createLiveCatalog, mergeLiveCatalog } from './live-catalog.js'
 
 const PREFIX = '/api/model-manager'
 const MAX_BODY_BYTES = 64 * 1024
-const LOOPBACK_NAMES = new Set(['127.0.0.1', '[::1]', '::1', 'localhost'])
 
 /** The Host must mount `llm`; everything else is optional at runtime. */
 export const inject = ['llm']
@@ -40,7 +39,6 @@ class HttpError extends Error {
 
 export function apply(ctx) {
   const llm = () => ctx.llm
-  const connection = () => ctx.get('connection')
   const defaultModel = () => ctx.get('agentDefaultModel')
   // Session logs on disk are the only complete usage source; the host snapshot
   // only exposes each session's tail.
@@ -49,6 +47,7 @@ export function apply(ctx) {
   const usage = createUsage(ctx, scan)
   const planUsage = createPlanUsage({ home: dshHome() })
   const hidden = createHidden(ctx, quota.channelRpc, dshHome(), channelState)
+  const liveCatalog = createLiveCatalog({ home: dshHome() })
   /** provider id → Map(model id → { name, multiplier, label, free }) */
   const nameCache = new Map()
 
@@ -58,7 +57,11 @@ export function apply(ctx) {
       () => server.register({
         kind: 'prefix',
         path: PREFIX,
-        handler: (req, res) => { void handle(req, res) },
+        auth: 'required',
+        handler: (req, res, peer) => {
+          if (peer === undefined) return fail(res, 401, 'forbidden', 'Authentication required')
+          void handle(req, res)
+        },
       }),
       'model-manager: api routes',
     )
@@ -66,11 +69,6 @@ export function apply(ctx) {
 
   async function handle(req, res) {
     try {
-      const rejection = rejectionFor(req, connection())
-      if (rejection !== undefined) {
-        fail(res, rejection, 'forbidden', rejection === 401 ? 'Authentication required' : 'Request rejected')
-        return
-      }
       const url = new URL(req.url ?? PREFIX, 'http://localhost')
       const tail = url.pathname.slice(PREFIX.length) || '/'
       if (req.method === 'GET' && tail === '/summary') return send(res, 200, await summary())
@@ -420,7 +418,7 @@ export function apply(ctx) {
   }
 
   /** Full catalog for one provider: offered models plus the hidden ones. */
-  async function describeCatalog(provider) {
+  async function describeCatalog(provider, options = {}) {
     const service = llm()
     const directory = service.listConfigurableProviders().find((entry) => entry.provider === provider)
     const settingsNs = directory?.settingsNs ?? null
@@ -473,30 +471,41 @@ export function apply(ctx) {
         }
       }
     }
-    const list = [...entries.values()].map((entry) => {
+    let list = [...entries.values()].map((entry) => {
       const meta = offeredMap.get(entry.id)
       return {
         ...entry,
+        installed: true,
         edition: editionOf(provider, entry.id),
         description: meta?.description ?? null,
         inputModalities: Array.isArray(meta?.inputModalities) ? [...meta.inputModalities] : [],
       }
     })
-    return { mechanism, list, settingsNs }
+    // Overlay the vendor's live catalog when one is known for this provider.
+    // A failed lookup leaves the installed catalog untouched.
+    let live = null
+    if (liveCatalog.has(provider)) {
+      const snapshot = await liveCatalog.snapshot(provider, { force: options.forceLive === true })
+      const merged = mergeLiveCatalog({ list, live: snapshot })
+      list = merged.list
+      live = merged.live
+    }
+    return { mechanism, list, settingsNs, live }
   }
 
-  /** One provider's catalog with per-model visibility. */
+  /** One provider's catalog with per-model visibility and live calibration. */
   async function models(url) {
     const provider = url.searchParams.get('provider') ?? ''
     if (provider === '') throw new HttpError(400, 'invalid-request', 'provider is required')
-    const { mechanism, list } = await describeCatalog(provider)
+    const { mechanism, list, live } = await describeCatalog(provider, { forceLive: url.searchParams.get('live') === '1' })
     return {
       ok: true,
       value: {
         provider,
         models: list,
         mechanism,
-        hidden: list.filter((model) => model.hidden).map((model) => model.id),
+        hidden: list.filter((model) => model.hidden && model.installed !== false).map((model) => model.id),
+        live,
       },
     }
   }
@@ -510,7 +519,10 @@ export function apply(ctx) {
       throw new HttpError(400, 'invalid-request', 'provider and hidden[] are required')
     }
     const { mechanism, list } = await describeCatalog(provider)
-    const catalogIds = list.map((model) => model.id)
+    // Only models in the installed DSH catalog can be routed, so only they may
+    // enter the provider's `models` allowlist. Live-only discoveries stay
+    // read-only in the page.
+    const catalogIds = list.filter((model) => model.installed !== false).map((model) => model.id)
     try {
       const applied = await hidden.setHidden(provider, wanted, mechanism, catalogIds)
       return { ok: true, value: { provider, mechanism, hidden: applied } }
@@ -599,75 +611,6 @@ function readJson(req) {
     })
     req.on('error', reject)
   })
-}
-
-/** Decide one request: an HTTP status to reject with, or `undefined` to allow. */
-function rejectionFor(req, connection) {
-  let decision
-  try {
-    const admit = connection?.admit
-    if (typeof admit === 'function') {
-      const admission = admit.call(connection, req)
-      const status = admission && typeof admission === 'object' ? admission.rejection : undefined
-      if (status === undefined) return undefined
-      decision = status
-    } else {
-      const reject = connection?.requestRejection
-      if (typeof reject === 'function') {
-        const status = reject.call(connection, req)
-        if (status === undefined) return undefined
-        decision = status
-      }
-    }
-  } catch {
-    return 503
-  }
-  if (decision !== undefined) return decision
-  return structuralRejection(req)
-}
-
-/** Loopback-only, no cross-site fetch, and an Origin/Referer authority match. */
-function structuralRejection(req) {
-  const host = authorityOf(req.headers.host, 'http')
-  if (host === null || !LOOPBACK_NAMES.has(host.hostname)) return 403
-  const site = String(req.headers['sec-fetch-site'] ?? '').toLowerCase()
-  if (site === 'cross-site') return 403
-  for (const header of ['origin', 'referer']) {
-    const raw = req.headers[header]
-    if (typeof raw !== 'string' || raw.trim() === '') continue
-    if (header === 'referer' && isDesktopRelayReferer(raw)) {
-      if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) return 403
-      continue
-    }
-    const authority = authorityOf(raw.trim())
-    if (authority === null) return 403
-    if (authority.scheme !== host.scheme || authority.hostname !== host.hostname || authority.port !== host.port) return 403
-  }
-  return undefined
-}
-
-/** Only the owned application page, never arbitrary custom-protocol pages. */
-function isDesktopRelayReferer(value) {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'dsh-app:' && url.hostname === 'app' && url.port === ''
-      && url.username === '' && url.password === ''
-  } catch {
-    return false
-  }
-}
-
-function authorityOf(value, defaultScheme) {
-  if (typeof value !== 'string' || value.trim() === '') return null
-  let url
-  try {
-    url = new URL(value.includes('://') ? value.trim() : `${defaultScheme ?? 'http'}://${value.trim()}`)
-  } catch {
-    return null
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-  const port = url.port === '' ? (url.protocol === 'https:' ? '443' : '80') : url.port
-  return { scheme: url.protocol.replace(':', ''), hostname: url.hostname.toLowerCase(), port }
 }
 
 /**

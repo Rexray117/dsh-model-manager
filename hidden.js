@@ -122,10 +122,33 @@ export function createHidden(ctx, channelRpc, homeDir, readChannelState) {
       const current = entry.options?.config ?? {}
       const providers = { ...(current.providers ?? {}) }
       const profile = { ...(providers[provider] ?? {}) }
+      const existingModels = Array.isArray(profile.models) ? profile.models : []
+      const known = new Set(catalogIds)
+      // Entries the installed catalog does not know about (hand-written custom
+      // ids) are kept verbatim: hiding installed models must not drop them.
+      const extras = existingModels.filter((model) => model !== null && typeof model === 'object' && typeof model.id === 'string' && !known.has(model.id))
+      const existingById = new Map(
+        existingModels
+          .filter((model) => model !== null && typeof model === 'object' && typeof model.id === 'string')
+          .map((model) => [model.id, model]),
+      )
       const keep = catalogIds.filter((id) => !wanted.includes(id))
       if (keep.length === 0) throw new Error('at least one model must stay enabled')
-      if (keep.length === catalogIds.length) delete profile.models
-      else profile.models = keep.map((id) => ({ id }))
+      // The allowlist replaces the installed catalog wholesale, so preserve
+      // every field (name override, contextWindow, ...) on kept entries rather
+      // than rebuilding them as bare `{ id }`.
+      const kept = keep.map((id) => {
+        const previous = existingById.get(id)
+        return previous === undefined ? { id } : { ...previous, id }
+      })
+      const nextModels = [...extras, ...kept]
+      const allBare = nextModels.every((model) =>
+        model !== null && typeof model === 'object' && typeof model.id === 'string' && Object.keys(model).length === 1)
+      // Equivalent to the installed catalog (nothing custom, no field
+      // overrides, every id kept): drop the allowlist so the route follows the
+      // installed catalog again.
+      if (extras.length === 0 && keep.length === catalogIds.length && allBare) delete profile.models
+      else profile.models = nextModels
       if (Object.keys(profile).length === 0) delete providers[provider]
       else providers[provider] = profile
       await editor.edit(entry, () => ({ ...current, providers }))

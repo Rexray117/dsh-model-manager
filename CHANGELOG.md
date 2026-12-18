@@ -2,6 +2,19 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.5.0 — 2026-12-18
+
+- **实时模型目录校准**：新增 `live-catalog.js`，向 opencode Go（`https://opencode.ai/zen/go/v1/models`）与 DeepSeek 官方（`https://api.deepseek.com/models`）查询实时模型目录，并叠加到内置 `pi-ai` 目录上。实测 opencode Go 的 `deepseek-v4.1-flash` 已指向 **DeepSeek V4.1 Flash 1214**（`deepseek/deepseek-v4.1-flash-1214`，2026-12-14 更新），而 DSH 0.3.0-rc.3 内置目录仍显示 1017；多款模型（MiMo、MiniMax、Qwen、Kimi、LongCat、Step、Muse 等）也已换名 / 新增 / 下线，现在页面按供应商实时目录显示最新名称。
+- 已装但供应商已下架的模型标为「已离线」（仍可屏蔽 / 恢复）；供应商新增但内置目录不支持的模型以只读「未内置」行展示，不会进入 `models` 白名单，也不可设为默认。
+- 请求 10 分钟缓存、失败 60 秒退避，超时 12 秒；无凭据、网络失败或上游异常时自动回退内置目录并给出提示，模型页刷新按钮与 `?live=1` 强制刷新。
+- `hidden.js` 在写 `models` 白名单时保留已有条目的自定义字段（如模型显示名）；仅在无自定义条目且恰为裸 ID 全集时才删除 `models` 键。
+- 新增 `test/`（`npm test`）：实时目录归一化 / 合并 / 缓存、屏蔽逻辑、`/models` 与 `/hidden` 路由集成测试，共 12 项。
+
+## 1.4.2 — 2026-12-16
+
+- 适配 DSH 0.3：移除对新版已改签名的 `connection.admit` 的直接调用，改为 WebServer 路由 `auth: 'required'` 统一鉴权；移除失效的 `rejectionFor`/`structuralRejection` 死代码。
+- 修复 DSH 0.3 下 `/api/model-manager/*` 返回 503 的问题。
+
 ## 1.4.1 — 2026-10-29
 
 - 修复：额度网格只显示有积分/钱包账户的供应商，导致纯计划计量的 `opencode-go` 整张卡片不出现（补 `hasPlan()` 判定）。

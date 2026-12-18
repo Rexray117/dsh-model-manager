@@ -1,9 +1,12 @@
 {
   "name": "dsh-model-manager",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": true,
   "description": "DeepSeek Harness plugin: model and provider manager page — browse every configured provider, hide or show models, set the default, watch remaining credits, plan-window quota (opencode Go) and real usage by hour/day/week/half-month/month read straight from session logs, with WorkBuddy edition grouping.",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "license": "MIT",
   "author": {
     "name": "Rexray117",
@@ -42,6 +45,7 @@
     "session-scan.js",
     "opencode-plan.js",
     "hidden.js",
+    "live-catalog.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

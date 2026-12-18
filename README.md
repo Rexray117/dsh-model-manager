@@ -1,8 +1,7 @@
 # Model Manager · 模型与供应商管理
 
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-4a7dff)](https://github.com/Rexray117/dsh-model-manager)
-[![CI](https://github.com/Rexray117/dsh-model-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Rexray117/dsh-model-manager/actions/workflows/ci.yml)
-[![version](https://img.shields.io/badge/version-1.4.1-brightgreen)](https://github.com/Rexray117/dsh-model-manager/releases)
+[![version](https://img.shields.io/badge/version-1.5.0-brightgreen)](https://github.com/Rexray117/dsh-model-manager/releases)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)]()
 
@@ -22,6 +21,7 @@
 - **供应商分组**：自动区分「已启用」（已注册适配器）与「可配置 · 未激活」两组；未激活的供应商说明它还缺凭据或配置。
 - **来源可见**：每个供应商显示名称、机器 ID、状态、剩余额度标签、模型数量、配置域（settingsNs）、默认接入地址。同名模型的归属一目了然。
 - **模型清单**：逐个供应商列出全部模型，包含 ID、描述与输入模态（文本 / 图像）标签，并标出当前默认项。
+- **实时目录校准**（1.5.0）：对 opencode Go 与 DeepSeek 官方，直接读取供应商自己的 `/models` 接口，用实时显示名覆盖过期内置目录（例如 opencode Go 的 `deepseek-v4.1-flash` 从内置的“DeepSeek V4.1 Flash 1017”更新为“DeepSeek V4.1 Flash 1214”）；供应商已下架的已装模型标为「已离线」但仍可屏蔽 / 恢复；供应商新增而内置目录不认识的模型标为「未内置（只读）」，仅展示、不参与屏蔽。查询失败或没有凭据时自动退回内置目录，不阻塞页面；模型页的刷新按钮与 `?live=1` 会强制拉取最新目录（正常 10 分钟缓存，失败 60 秒后重试）。
 - **屏蔽 / 恢复模型**：每行右侧的眼睛按钮切换该模型是否出现在对话框的模型菜单；表头另有「全部恢复」「全部屏蔽（二次确认）」「显示已屏蔽」开关，隐藏行会灰显并标注「已屏蔽」。屏蔽数量实时显示在按钮上。
 - **WorkBuddy 双版本管理**：`workbuddy` 路由同时承载**国际版**（www.workbuddy.ai 的 gpt / gemini / claude / grok 系）与**国内版**（腾讯 CodeBuddy 的 glm / hy / kimi / minimax / deepseek 系）模型。每个模型带「国际版 / 国内版 / 共用」标签，详情页顶部按版本分组显示数量并各带「屏蔽 / 恢复」按钮，另有「全部版本 / 国际版 / 国内版」筛选，可整组退出模型菜单。
 - **搜索与筛选**：按供应商名、供应商 ID、模型名、模型 ID、描述实时过滤；支持「全部 / 已启用 / 未激活」三档。
@@ -75,6 +75,7 @@
             ├── llm.listProviders()                 已注册路由
             ├── llm.listConfigurableProviders()     可配置目录
             ├── llm.listModels(provider)            模型目录
+            ├── live-catalog.js                     供应商实时 /models 校准（只读叠加）
             └── agentDefaultModel.currentSelection() / saveSelection()
 ```
 
@@ -85,7 +86,7 @@ Host 侧复用 Harness 已有的 `llm` 与 `agentDefaultModel` 服务，不重�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/model-manager/summary` | 供应商列表 + 当前默认模型 |
-| GET | `/api/model-manager/models?provider=<id>` | 单个供应商的模型目录 |
+| GET | `/api/model-manager/models?provider=<id>` | 单个供应商的模型目录（实时校准结果；加 `&live=1` 强制刷新） |
 | POST | `/api/model-manager/default` | 设置默认模型，body 为 `{provider, model, reasoningEffort?}` |
 | GET | `/api/model-manager/quota?days=7` | 额度 + 逐模型消耗快照（默认 7 日窗口，上限 90） |
 | POST | `/api/model-manager/quota/refresh` | 重新查询上游额度（渠道积分 + DeepSeek 钱包） |
@@ -118,7 +119,7 @@ WorkBuddy 客户端分两个构建，但 channel pack 用**同一条 `workbuddy`
 - 版本筛选与搜索、隐藏开关叠加生效；「全部屏蔽 / 全部恢复」仍是整供应商口径。
 - 国内形态的对应路由 `buddy`（CodeBuddy 腾讯）同样带「国内版」标签，可一并管理。
 
-所有路由先经过 Harness 的浏览器鉴权（`connection.admit`）；在未挂载该服务的组合中退化为结构校验：仅回环地址、禁止跨站请求、Origin/Referer 必须与 Host 同源。
+所有路由注册为 `auth: 'required'`，由 Harness 的 WebServer 统一完成连接准入与浏览器鉴权，并把已认证的 peer 传给处理器（DSH 0.3 起 `connection.admit` 的内部签名已变化，插件不再直接调用它）。
 
 ## 安装
 
@@ -148,7 +149,7 @@ WorkBuddy 客户端分两个构建，但 channel pack 用**同一条 `workbuddy`
 
 | 项 | 要求 |
 | --- | --- |
-| DSH | 0.2.x（桌面端 / Web 端均可，插件只用到 `llm`、`agentDefaultModel`、`connection` 等稳定服务） |
+| DSH | 0.2.x / 0.3.x（桌面端 / Web 端均可，插件只用到 `llm`、`agentDefaultModel`、`webServer` 等稳定服务） |
 | Node | 插件随 DSH 运行时执行，无需单独安装；会话日志解析依赖 Node ≥ 22.15 的内置 zstd |
 | 平台 | Windows / macOS / Linux 均可；额度查询按渠道接口，与平台无关 |
 | 可选依赖 | 无。不引入任何第三方 npm 包（`dependencies` 为空） |
@@ -170,6 +171,8 @@ model-mangener/
 ├── session-scan.js   会话日志增量扫描（zstd + mtime/size 缓存）
 ├── opencode-plan.js  opencode Go 计划额度接口
 ├── hidden.js         模型屏蔽（channel-pack / pi-ai 白名单 / 本地记录）
+├── live-catalog.js   供应商实时 /models 目录拉取、缓存与只读叠加
+├── test/*.test.mjs   单元 / 路由集成测试（npm test）
 ├── cordis.patch.yml  插件声明
 └── locale/*.json     中英文文案
 ```
@@ -190,6 +193,7 @@ model-mangener/
 **dsh-model-manager** is a plugin for [DeepSeek Harness](https://github.com/Rexray117/dsh-model-manager) desktop that fixes one specific pain: once you wire up several providers (official API, channel packs, third-party aggregators), the model picker becomes an undifferentiated wall of names. This plugin adds a full-page console with three views:
 
 - **Models** — every provider with its ID, status, credit badge, model count and endpoint; per-model hide/show so unwanted entries disappear from the chat picker; one-click "set as default"; WorkBuddy international/CN edition grouping.
+- **Live catalog overlay** — opencode Go and DeepSeek official are queried directly so stale bundled names are refreshed (e.g. `deepseek-v4.1-flash` → "DeepSeek V4.1 Flash 1214"), retired models are marked offline, and vendor-only additions are shown read-only. Falls back to the installed catalog on any failure.
 - **Quota & burn** — remaining credits or wallet balance per provider, package breakdown, plan windows (opencode Go rolling/weekly/monthly percentage), per-model burn rate weighted by price multiplier.
 - **Usage** — real hourly / daily / weekly / half-month / monthly token usage, read directly from `~/.dsh/sessions/**/session.v4.jsonl.zstd` (`assistant/message.usage`), so API-only providers are metered exactly instead of estimated.
 
@@ -198,4 +202,3 @@ No runtime dependencies, no telemetry, everything stays local. UI follows the Ha
 ## 许可证
 
 [MIT](./LICENSE) © Rexray117
-

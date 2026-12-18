@@ -40,6 +40,8 @@ window.__ModuleLoader__.load({
         'status.active': '已启用',
         'status.dormant': '未激活',
         'status.error': '配置异常',
+        'status.offline': '已下线',
+        'status.unsupported': 'DSH 未内置',
         'detail.baseURL': '默认地址',
         'detail.settings': '配置域',
         'detail.models': '{n} 个模型',
@@ -50,6 +52,9 @@ window.__ModuleLoader__.load({
         'model.saving': '保存中…',
         'model.text': '文本',
         'model.image': '图像',
+        'model.unsupported': '未内置',
+        'live.ok': '实时目录已校准（{source} · {time}）：{n} 个在线模型。已下线的旧模型保留标记，新增但未内置的模型只读展示。',
+        'live.error': '实时目录暂不可用（{message}），当前显示 DSH 内置目录。',
         'empty.select': '从左侧选择一个供应商，查看它的模型列表。',
         'empty.models': '这个供应商还没有公开模型。',
         'empty.search': '没有匹配的供应商或模型。',
@@ -155,6 +160,7 @@ window.__ModuleLoader__.load({
         'hidden.saved': '已更新：{n} 个模型被屏蔽',
         'hidden.hint': '屏蔽的模型不会再出现在对话框的模型菜单里；渠道供应商实时生效，API 路由写入配置后立即重载。',
         'hidden.localHint': '该供应商不支持原生屏蔽，仅在此页隐藏。',
+        'hidden.unsupported': '实时目录新增，但当前 DSH 内置目录没有这个模型，暂时无法启用。',
         'hidden.showHidden': '显示已屏蔽',
         'edition.intl': '国际版',
         'edition.cn': '国内版',
@@ -182,6 +188,8 @@ window.__ModuleLoader__.load({
         'status.active': 'Active',
         'status.dormant': 'Inactive',
         'status.error': 'Config error',
+        'status.offline': 'Offline',
+        'status.unsupported': 'Not built into DSH',
         'detail.baseURL': 'Default endpoint',
         'detail.settings': 'Settings',
         'detail.models': '{n} models',
@@ -192,6 +200,9 @@ window.__ModuleLoader__.load({
         'model.saving': 'Saving…',
         'model.text': 'Text',
         'model.image': 'Image',
+        'model.unsupported': 'Not installed',
+        'live.ok': 'Live catalog checked ({source} · {time}): {n} models online. Installed models no longer served are marked offline; new models not built into DSH are shown read-only.',
+        'live.error': 'Live catalog unavailable ({message}); showing the DSH installed catalog.',
         'empty.select': 'Pick a provider on the left to see its models.',
         'empty.models': 'This provider publishes no models yet.',
         'empty.search': 'No provider or model matches the search.',
@@ -297,6 +308,7 @@ window.__ModuleLoader__.load({
         'hidden.saved': 'Updated: {n} models hidden',
         'hidden.hint': 'Hidden models disappear from the conversation model menu; channel providers apply immediately, API routes reload after a config write.',
         'hidden.localHint': 'This provider has no native hide switch; the choice only applies to this page.',
+        'hidden.unsupported': 'New in the live catalog, but not in the installed DSH catalog yet — cannot be enabled here.',
         'hidden.showHidden': 'Show hidden',
         'edition.intl': 'International',
         'edition.cn': 'Domestic',
@@ -490,6 +502,16 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(value) || value <= 0) return '—'
       if (value < 1) return `${Math.max(1, Math.round(value * 24))}h`
       return `${value >= 100 ? Math.round(value) : value.toFixed(1)}d`
+    }
+
+    /** Wall-clock time for the live-catalog calibration stamp. */
+    function fmtClock(ts) {
+      if (!Number.isFinite(ts)) return '—'
+      try {
+        return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+      } catch {
+        return '—'
+      }
     }
 
     /** Normalize the unit the channel pack reports for a balance. */
@@ -884,16 +906,21 @@ window.__ModuleLoader__.load({
           if (options?.force !== true && existing !== undefined && (existing.status === 'ready' || existing.status === 'loading')) return
           putCatalog(providerId, { status: 'loading', models: [], error: null, mechanism: existing?.mechanism ?? null })
           try {
-            const value = await api(`/models?provider=${encodeURIComponent(providerId)}`, { timeout: 20000 })
+            // `live=1` asks the Host to bypass its live-catalog cache; only the
+            // explicit refresh button does that, so hiding a model never waits
+            // on a vendor request.
+            const live = options?.live === true ? '&live=1' : ''
+            const value = await api(`/models?provider=${encodeURIComponent(providerId)}${live}`, { timeout: 20000 })
             putCatalog(providerId, {
               status: 'ready',
               models: value.models ?? [],
               error: null,
               mechanism: value.mechanism ?? null,
               hidden: Array.isArray(value.hidden) ? value.hidden : [],
+              live: value.live ?? null,
             })
           } catch (error) {
-            putCatalog(providerId, { status: 'error', models: [], error: describeError(error), mechanism: null })
+            putCatalog(providerId, { status: 'error', models: [], error: describeError(error), mechanism: null, live: null })
           }
         }, [putCatalog])
 
@@ -1003,7 +1030,10 @@ window.__ModuleLoader__.load({
         const selectedProvider = summary.providers.find((provider) => provider.id === selected) ?? null
         const selectedEntry = selected === null ? undefined : catalog[selected]
         const allModelsOfSelected = selectedEntry?.models ?? []
-        const hiddenIdsOfSelected = allModelsOfSelected.filter((model) => model.hidden === true).map((model) => model.id)
+        // Live-only discoveries (installed === false) are read-only: they are
+        // never part of hide/show operations or the default-model switch.
+        const installedModelsOfSelected = allModelsOfSelected.filter((model) => model.installed !== false)
+        const hiddenIdsOfSelected = installedModelsOfSelected.filter((model) => model.hidden === true).map((model) => model.id)
         const intlModels = allModelsOfSelected.filter((model) => model.edition === 'intl')
         const cnModels = allModelsOfSelected.filter((model) => model.edition === 'cn')
         const hasEditions = intlModels.length > 0 || cnModels.length > 0
@@ -1099,7 +1129,7 @@ window.__ModuleLoader__.load({
           const entry = selectedEntry
           const total = entry?.status === 'ready' ? entry.models.length : null
           const hiddenCount = hiddenIdsOfSelected.length
-          const allIds = allModelsOfSelected.map((model) => model.id)
+          const allIds = installedModelsOfSelected.map((model) => model.id)
           const mechanism = entry?.mechanism ?? null
           return h('div', { className: 'mm-detail' },
             h('div', { className: 'mm-detail-head' },
@@ -1156,11 +1186,19 @@ window.__ModuleLoader__.load({
                   className: 'mm-btn',
                   disabled: entry?.status === 'loading',
                   title: t('detail.refresh'),
-                  onClick: () => { void loadModels(selectedProvider.id, { force: true }) },
+                  onClick: () => { void loadModels(selectedProvider.id, { force: true, live: true }) },
                 },
                 entry?.status === 'loading' ? h('span', { className: 'mm-spin' }) : h(Icon, { name: 'refresh', size: 15 })),
               ),
             ),
+            entry?.live
+              ? h('div', {
+                className: 'mm-hint',
+                style: { margin: '10px 16px 0', color: entry.live.ok ? undefined : 'var(--dsw-alias-state-warn-primary)', lineHeight: 1.6 },
+              }, entry.live.ok
+                ? t('live.ok', { source: entry.live.label ?? '—', time: fmtClock(entry.live.at), n: entry.live.total ?? 0 })
+                : t('live.error', { message: entry.live.error ?? 'error' }))
+              : null,
 
             h('div', { className: 'mm-detail-body' },
               hasEditions
@@ -1238,6 +1276,8 @@ window.__ModuleLoader__.load({
                             isDefault ? h('span', { className: 'mm-chip mm-chip-brand' }, h(Icon, { name: 'check', size: 11 }), t('model.default')) : null,
                             hiddenModel ? h('span', { className: 'mm-chip' }, h(Icon, { name: 'eyeOff', size: 11 }), t('hidden.chip')) : null,
                             model.dead ? h('span', { className: 'mm-chip', style: { color: 'var(--dsw-alias-state-error-primary)' } }, t('status.error')) : null,
+                            model.offline === true ? h('span', { className: 'mm-chip', style: { color: 'var(--dsw-alias-state-warn-primary)' } }, t('status.offline')) : null,
+                            model.installed === false ? h('span', { className: 'mm-chip', title: t('hidden.unsupported') }, t('status.unsupported')) : null,
                           ),
                           model.description ? h('div', { className: 'mm-model-desc' }, model.description) : null,
                           (model.inputModalities ?? []).length > 0
@@ -1249,6 +1289,8 @@ window.__ModuleLoader__.load({
                         h('div', { className: 'mm-model-side' },
                           isDefault
                             ? h('span', { className: 'mm-chip mm-chip-brand' }, h(Icon, { name: 'check', size: 11 }), t('model.default'))
+                            : model.installed === false
+                              ? h('span', { className: 'mm-chip', title: t('hidden.unsupported') }, t('model.unsupported'))
                             : h('button', {
                               type: 'button',
                               className: 'mm-btn',
@@ -1259,10 +1301,11 @@ window.__ModuleLoader__.load({
                             type: 'button',
                             className: 'mm-eye',
                             'data-on': hiddenModel ? 'true' : 'false',
-                            disabled: hiddenBusy,
-                            title: hiddenModel ? t('hidden.restore') : t('hidden.show'),
-                            'aria-label': hiddenModel ? t('hidden.restore') : t('hidden.show'),
+                            disabled: hiddenBusy || model.installed === false,
+                            title: model.installed === false ? t('hidden.unsupported') : hiddenModel ? t('hidden.restore') : t('hidden.show'),
+                            'aria-label': model.installed === false ? t('hidden.unsupported') : hiddenModel ? t('hidden.restore') : t('hidden.show'),
                             onClick: () => {
+                              if (model.installed === false) return
                               const next = hiddenModel
                                 ? hiddenIdsOfSelected.filter((id) => id !== model.id)
                                 : [...hiddenIdsOfSelected, model.id]
